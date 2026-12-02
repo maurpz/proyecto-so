@@ -55,3 +55,7 @@ double MetricsCollector::getAverageResponseTime() const {
 void MetricsCollector::reset() {
     completedProcesses.clear();
 }
+
+int MetricsCollector::getCompletedCount() const {
+    return static_cast<int>(completedProcesses.size());
+}

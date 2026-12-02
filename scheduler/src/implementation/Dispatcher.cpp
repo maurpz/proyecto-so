@@ -1,15 +1,16 @@
 #include "Dispatcher.hpp"
+#include <utility>
 
 void Dispatcher::dispatch(
     VirtualCPU& cpu,
     Process process,
     int64_t currentTime
 ) {
-    if(!process.hasStarted()) {
+    if (!process.hasStarted()) {
         process.firstStartTime = currentTime;
     }
-    cpu.loadProcess(process);
-    cpu.execute(currentTime);
+
+    cpu.loadProcess(std::move(process));
 }
 
 Process Dispatcher::preempt(VirtualCPU& cpu) {

@@ -1,6 +1,7 @@
 #include "SimulationCoordinator.hpp"
 #include "FCFSScheduler.hpp"
 #include <memory>
+#include <iostream>
 
 int main() {
 
@@ -29,6 +30,20 @@ int main() {
     coordinator.addProcess(p2);
 
     coordinator.advance(9);
+
+    const auto& metrics =
+    coordinator.getEngines()[0].getMetrics();
+
+    std::cout
+        << "\nCompleted: "
+        << metrics.getCompletedCount()
+        << "\nAverage waiting: "
+        << metrics.getAverageWaitingTime()
+        << "\nAverage turnaround: "
+        << metrics.getAverageTurnaroundTime()
+        << "\nAverage response: "
+        << metrics.getAverageResponseTime()
+        << std::endl;
 
     return 0;
 }
