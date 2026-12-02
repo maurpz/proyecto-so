@@ -1,34 +1,49 @@
-#include "SimulationCoordinator.hpp"
-#include "FCFSScheduler.hpp"
+#include <iostream>
+#include <thread>
 #include <memory>
+
+#include "DataCollector.hpp"
+#include "SimulationRunner.hpp"
+#include "SimulationCoordinator.hpp"
+#include "SimulationEngine.hpp"
+#include "FCFSScheduler.hpp"
+#include "ThreadSafeQueue.hpp"
+#include "CapturedProcess.hpp"
 
 int main() {
 
+    // 01. Crear la cola compartida.
+    ThreadSafeQueue<CapturedProcess> queue;
+
+    // 02. Crear el Coordinator.
     SimulationCoordinator coordinator;
 
+    // 03. Registrar los motores de simulación.
     coordinator.addEngine(
         SimulationEngine(
             std::make_unique<FCFSScheduler>()
         )
     );
 
-    Process p1{};
-    p1.pid = 1;
-    p1.name = "Process 1";
-    p1.burstTime = 10;
+    // 04. Crear el productor.
+    DataCollector collector(queue);
 
-    coordinator.addProcess(p1);
+    // 05. Crear el consumidor.
+    SimulationRunner runner(coordinator, queue);
 
-    coordinator.advance(3);
+    // 06. Ejecutar DataCollector.
+    std::thread collectorThread([&collector]() {
+        collector.run();
+    });
 
-    Process p2{};
-    p2.pid = 2;
-    p2.name = "Process 2";
-    p2.burstTime = 2;
+    // 07. Ejecutar SimulationRunner.
+    std::thread runnerThread([&runner]() {
+        runner.run();
+    });
 
-    coordinator.addProcess(p2);
-
-    coordinator.advance(9);
+    // 08. Esperar a los hilos.
+    collectorThread.join();
+    runnerThread.join();
 
     return 0;
 }

@@ -26,7 +26,7 @@ int64_t FCFSScheduler::getExecutionLimit(
 }
 
 bool FCFSScheduler::shouldPreempt(
-    const Process& runningProcess
+    const Process&
 ) const {
     return false;
 }

@@ -1,5 +1,6 @@
 #include "SimulationEngine.hpp"
 #include <algorithm>
+#include <iostream>
 
 SimulationEngine::SimulationEngine(
     std::unique_ptr<IScheduler> scheduler
@@ -76,12 +77,31 @@ void SimulationEngine::advanceTo(int64_t targetTime) {
             executionLimit - executedInTurn,
             cpu.getCurrentProcess().remainingTime
         });
+        std::cout
+            << "[DEBUG]"
+            << " | Process: " << cpu.getCurrentProcess().name
+            << " | currentTime: " << currentTime
+            << " | targetTime: " << targetTime
+            << " | executionLimit: " << executionLimit
+            << " | executedInTurn: " << executedInTurn
+            << " | remainingTime: "
+            << cpu.getCurrentProcess().remainingTime
+            << " | duration: " << duration
+            << std::endl;
 
         if (duration <= 0) {
             throw std::logic_error(
                 "Invalid execution duration."
             );
         }
+
+        std::cout
+            << "[CPU] "
+            << cpu.getCurrentProcess().name
+            << " | From: " << currentTime
+            << " | To: " << currentTime + duration
+            << " | Duration: " << duration
+            << '\n';
 
         // 08. Ejecutar el proceso.
         int64_t timeExecuted = cpu.execute(duration);
