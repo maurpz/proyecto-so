@@ -80,6 +80,7 @@ void SimulationEngine::advanceTo(int64_t targetTime) {
         std::cout
             << "[DEBUG]"
             << " | Process: " << cpu.getCurrentProcess().name
+            << " | PID: " << cpu.getCurrentProcess().pid
             << " | currentTime: " << currentTime
             << " | targetTime: " << targetTime
             << " | executionLimit: " << executionLimit
