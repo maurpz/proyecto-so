@@ -1,0 +1,29 @@
+{
+  "fuente": "ftrace",
+  "unidad": "us",
+  "cantidad_procesos": 4,
+  "procesos": [
+    {"pid":101,"nombre":"carga larga","prioridad":125,"fin_observado_us":100000011,"llegada_us":0,"rafaga_us":10,"intervalos_cpu":[{"cpu":0,"inicio_us":100000000,"fin_us":100000004},{"cpu":0,"inicio_us":100000005,"fin_us":100000011}]},
+    {"pid":102,"nombre":"corta","prioridad":120,"fin_observado_us":100000013,"llegada_us":2,"rafaga_us":3,"intervalos_cpu":[{"cpu":1,"inicio_us":100000010,"fin_us":100000013}]},
+    {"pid":103,"nombre":"media","prioridad":110,"fin_observado_us":100000014,"llegada_us":3,"rafaga_us":4,"intervalos_cpu":[{"cpu":2,"inicio_us":100000010,"fin_us":100000014}]},
+    {"pid":104,"nombre":"tardia","prioridad":120,"fin_observado_us":100000030,"llegada_us":19,"rafaga_us":3,"intervalos_cpu":[{"cpu":1,"inicio_us":100000027,"fin_us":100000030}]}
+  ],
+  "resultados": [
+    {"algoritmo":"FCFS",
+      "tramos":[{"pid":101,"inicio_us":0,"fin_us":10},{"pid":102,"inicio_us":10,"fin_us":13},{"pid":103,"inicio_us":13,"fin_us":17},{"pid":0,"inicio_us":17,"fin_us":19},{"pid":104,"inicio_us":19,"fin_us":22}],
+      "procesos":[{"pid":101,"espera_us":0,"respuesta_us":0,"retorno_us":10},{"pid":102,"espera_us":8,"respuesta_us":8,"retorno_us":11},{"pid":103,"espera_us":10,"respuesta_us":10,"retorno_us":14},{"pid":104,"espera_us":0,"respuesta_us":0,"retorno_us":3}],
+      "espera_promedio_us":4.500},
+    {"algoritmo":"Round Robin","quantum_us":3,
+      "tramos":[{"pid":101,"inicio_us":0,"fin_us":3},{"pid":102,"inicio_us":3,"fin_us":6},{"pid":103,"inicio_us":6,"fin_us":9},{"pid":101,"inicio_us":9,"fin_us":12},{"pid":103,"inicio_us":12,"fin_us":13},{"pid":101,"inicio_us":13,"fin_us":16},{"pid":101,"inicio_us":16,"fin_us":17},{"pid":0,"inicio_us":17,"fin_us":19},{"pid":104,"inicio_us":19,"fin_us":22}],
+      "procesos":[{"pid":101,"espera_us":7,"respuesta_us":0,"retorno_us":17},{"pid":102,"espera_us":1,"respuesta_us":1,"retorno_us":4},{"pid":103,"espera_us":6,"respuesta_us":3,"retorno_us":10},{"pid":104,"espera_us":0,"respuesta_us":0,"retorno_us":3}],
+      "espera_promedio_us":3.500},
+    {"algoritmo":"Prioridad",
+      "tramos":[{"pid":101,"inicio_us":0,"fin_us":10},{"pid":103,"inicio_us":10,"fin_us":14},{"pid":102,"inicio_us":14,"fin_us":17},{"pid":0,"inicio_us":17,"fin_us":19},{"pid":104,"inicio_us":19,"fin_us":22}],
+      "procesos":[{"pid":101,"espera_us":0,"respuesta_us":0,"retorno_us":10},{"pid":102,"espera_us":12,"respuesta_us":12,"retorno_us":15},{"pid":103,"espera_us":7,"respuesta_us":7,"retorno_us":11},{"pid":104,"espera_us":0,"respuesta_us":0,"retorno_us":3}],
+      "espera_promedio_us":4.750},
+    {"algoritmo":"HRRN",
+      "tramos":[{"pid":101,"inicio_us":0,"fin_us":10},{"pid":102,"inicio_us":10,"fin_us":13},{"pid":103,"inicio_us":13,"fin_us":17},{"pid":0,"inicio_us":17,"fin_us":19},{"pid":104,"inicio_us":19,"fin_us":22}],
+      "procesos":[{"pid":101,"espera_us":0,"respuesta_us":0,"retorno_us":10},{"pid":102,"espera_us":8,"respuesta_us":8,"retorno_us":11},{"pid":103,"espera_us":10,"respuesta_us":10,"retorno_us":14},{"pid":104,"espera_us":0,"respuesta_us":0,"retorno_us":3}],
+      "espera_promedio_us":4.500}
+  ]
+}

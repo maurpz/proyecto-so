@@ -1,0 +1,12 @@
+# Traza sintética para comprobar el cálculo en microsegundos.
+idle-0     [000] d..2  100.000000: sched_switch: prev_comm=swapper/0 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=carga larga next_pid=101 next_prio=125
+larga-101  [000] d..2  100.000004: sched_switch: prev_comm=carga larga prev_pid=101 prev_prio=125 prev_state=R+ ==> next_comm=swapper/0 next_pid=0 next_prio=120
+idle-0     [000] d..2  100.000005: sched_switch: prev_comm=swapper/0 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=carga larga next_pid=101 next_prio=125
+idle-0     [001] d..2  100.000010: sched_switch: prev_comm=swapper/1 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=corta next_pid=102 next_prio=120
+idle-0     [002] d..2  100.000010: sched_switch: prev_comm=swapper/2 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=media next_pid=103 next_prio=110
+larga-101  [000] ..... 100.000010: sched_process_exit: comm=carga larga pid=101 prio=125
+larga-101  [000] d..2  100.000011: sched_switch: prev_comm=carga larga prev_pid=101 prev_prio=125 prev_state=I ==> next_comm=swapper/0 next_pid=0 next_prio=120
+corta-102  [001] d..2  100.000013: sched_switch: prev_comm=corta prev_pid=102 prev_prio=120 prev_state=X ==> next_comm=swapper/1 next_pid=0 next_prio=120
+media-103  [002] d..2  100.000014: sched_switch: prev_comm=media prev_pid=103 prev_prio=110 prev_state=Z ==> next_comm=sin terminar next_pid=105 next_prio=120
+idle-0     [001] d..2  100.000027: sched_switch: prev_comm=swapper/1 prev_pid=0 prev_prio=120 prev_state=R ==> next_comm=tardia next_pid=104 next_prio=120
+tardia-104 [001] d..2  100.000030: sched_switch: prev_comm=tardia prev_pid=104 prev_prio=120 prev_state=X ==> next_comm=swapper/1 next_pid=0 next_prio=120

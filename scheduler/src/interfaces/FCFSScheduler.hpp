@@ -1,24 +1,24 @@
 #pragma once
 
-#include <queue>
 #include "IScheduler.hpp"
+#include "SchedulingResult.hpp"
 
 class FCFSScheduler : public IScheduler {
 private:
-    std::queue<Process> readyQueue;
+    int64_t currentTime = 0;
+    void sortByArrival(
+        std::vector<Process>& processes
+    );
+
+    void executeProcess(
+        Process& process,
+        int64_t& currentTime,
+        SchedulingResult& result
+    );
 
 public:
-    void addProcess(Process process) override;
 
-    Process selectNext() override;
-
-    bool hasProcesses() const override;
-
-    int64_t getExecutionLimit(
-        const Process& process
-    ) const override;
-
-    bool shouldPreempt(
-        const Process& runningProcess
-    ) const override;
+    SchedulingResult schedule(
+        std::queue<Process> processes
+    ) override;
 };

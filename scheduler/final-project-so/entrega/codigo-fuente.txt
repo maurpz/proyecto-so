@@ -1,0 +1,1314 @@
+===== modelo.hpp =====
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <istream>
+#include <string>
+#include <vector>
+
+using Tiempo = std::int64_t; // Todos los tiempos se expresan en microsegundos.
+
+struct IntervaloCPU {
+    int cpu;
+    Tiempo inicio;
+    Tiempo fin;
+};
+
+struct Proceso {
+    int pid;
+    std::string nombre;
+    int prioridad;
+    Tiempo finObservado = 0;
+    Tiempo rafaga = 0;
+    Tiempo llegada = 0;
+    std::vector<IntervaloCPU> intervalos;
+};
+
+struct Tramo {
+    int pid; // 0 representa CPU ociosa.
+    Tiempo inicio;
+    Tiempo fin;
+};
+
+struct Resultado {
+    std::string algoritmo;
+    std::vector<Tramo> tramos;
+};
+
+std::vector<Proceso> leerTraza(std::istream& entrada, bool exigirMarcaFinal = false,
+                              const std::function<void(const Proceso&)>& alTerminar = {});
+void prepararLlegadas(std::vector<Proceso>& procesos);
+std::vector<Resultado> planificar(const std::vector<Proceso>& procesos, Tiempo quantum);
+void guardarResultados(const std::string& archivo, const std::vector<Proceso>& procesos,
+                       const std::vector<Resultado>& resultados, Tiempo quantum);
+void ejecutarEnVivo(std::istream& entrada, Tiempo quantum, const std::string& archivo);
+
+
+===== captura/recolector.cpp =====
+
+#include "modelo.hpp"
+
+#include <algorithm>
+#include <optional>
+#include <regex>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+
+namespace {
+
+struct EntradaCPU {
+    int cpu;
+    Tiempo instante;
+};
+
+struct CambioCPU {
+    EntradaCPU marca;
+    int pidAnterior;
+    std::string estadoAnterior;
+    int pidSiguiente;
+    std::string nombreSiguiente;
+    int prioridadSiguiente;
+};
+
+struct ProcesoEnCaptura {
+    Proceso proceso;
+    std::optional<EntradaCPU> entrada;
+    bool termino = false;
+};
+
+std::optional<CambioCPU> leerCambioCPU(const std::string& linea) {
+    // De cada línea extraemos CPU, tiempo, proceso que sale y proceso que entra.
+    static const std::regex formato(
+        R"(\[([0-9]+)\].*?([0-9]+)\.([0-9]+): sched_switch: )"
+        R"(prev_comm=.*? prev_pid=([0-9]+) prev_prio=-?[0-9]+ prev_state=(\S+) ==> )"
+        R"(next_comm=(.*?) next_pid=([0-9]+) next_prio=(-?[0-9]+)\s*$)");
+    std::smatch campos;
+    if (!std::regex_search(linea, campos, formato)) {
+        return std::nullopt;
+    }
+
+    std::string fraccion = campos[3];
+    fraccion.resize(6, '0');
+    const Tiempo instante = std::stoll(campos[2]) * 1'000'000 + std::stoll(fraccion);
+    return CambioCPU{{std::stoi(campos[1]), instante},
+                     std::stoi(campos[4]), campos[5],
+                     std::stoi(campos[7]), campos[6], std::stoi(campos[8])};
+}
+
+std::optional<int> leerPidTerminado(const std::string& linea) {
+    static const std::regex formato(
+        R"(: sched_process_exit: .*? pid=([0-9]+) prio=-?[0-9]+\b)");
+    std::smatch campos;
+    if (std::regex_search(linea, campos, formato)) {
+        return std::stoi(campos[1]);
+    }
+    return std::nullopt;
+}
+
+void cerrarTramo(ProcesoEnCaptura& registro, const EntradaCPU& salida) {
+    if (registro.entrada && registro.entrada->cpu == salida.cpu &&
+        registro.entrada->instante <= salida.instante) {
+        const Tiempo inicio = registro.entrada->instante;
+        registro.proceso.intervalos.push_back({salida.cpu, inicio, salida.instante});
+        registro.proceso.rafaga += salida.instante - inicio;
+    }
+    registro.entrada.reset();
+}
+
+} // namespace
+
+void prepararLlegadas(std::vector<Proceso>& procesos) {
+    if (procesos.empty()) {
+        throw std::runtime_error("La captura no contiene procesos completos con tiempo de CPU.");
+    }
+
+    std::sort(procesos.begin(), procesos.end(), [](const Proceso& a, const Proceso& b) {
+        if (a.finObservado == b.finObservado) {
+            return a.pid < b.pid;
+        }
+        return a.finObservado < b.finObservado;
+    });
+
+    const Tiempo primeraTerminacion = procesos.front().finObservado;
+    for (auto& proceso : procesos) {
+        proceso.llegada = proceso.finObservado - primeraTerminacion;
+    }
+}
+
+std::vector<Proceso> leerTraza(std::istream& entrada, bool exigirMarcaFinal,
+                              const std::function<void(const Proceso&)>& alTerminar) {
+    std::unordered_map<int, ProcesoEnCaptura> activos;
+    std::vector<Proceso> terminados;
+    std::string linea;
+    bool capturaCompleta = false;
+
+    while (std::getline(entrada, linea)) {
+        if (linea == "# fin-captura-ftrace") {
+            capturaCompleta = true;
+            break;
+        }
+        if (const auto pid = leerPidTerminado(linea)) {
+            // Se marca el fin. El último sched_switch cierra el tramo pendiente.
+            auto proceso = activos.find(*pid);
+            if (proceso != activos.end()) {
+                proceso->second.termino = true;
+            }
+            continue;
+        }
+
+        const auto cambio = leerCambioCPU(linea);
+        if (!cambio) {
+            continue;
+        }
+
+        auto anterior = activos.find(cambio->pidAnterior);
+        if (anterior != activos.end()) {
+            auto& registro = anterior->second;
+            cerrarTramo(registro, cambio->marca);
+
+            if (registro.termino || cambio->estadoAnterior.find_first_of("XxZ") != std::string::npos) {
+                registro.proceso.finObservado = cambio->marca.instante;
+                if (registro.proceso.rafaga > 0) {
+                    terminados.push_back(std::move(registro.proceso));
+                    if (alTerminar) {
+                        alTerminar(terminados.back());
+                    }
+                }
+                activos.erase(anterior);
+            }
+        }
+
+        if (cambio->pidSiguiente != 0) {
+            auto [posicion, primeraVez] = activos.try_emplace(cambio->pidSiguiente);
+            auto& registro = posicion->second;
+            if (primeraVez) {
+                registro.proceso.pid = cambio->pidSiguiente;
+                registro.proceso.nombre = cambio->nombreSiguiente;
+                registro.proceso.prioridad = cambio->prioridadSiguiente;
+            }
+            registro.entrada = cambio->marca;
+        }
+    }
+
+    if (entrada.bad()) {
+        throw std::runtime_error("Error al leer la traza de Linux.");
+    }
+    if (exigirMarcaFinal && !capturaCompleta) {
+        throw std::runtime_error("La captura se interrumpió antes de confirmar el final de la traza.");
+    }
+    prepararLlegadas(terminados);
+    return terminados;
+}
+
+
+===== algoritmos/planificadores.hpp =====
+
+#pragma once
+
+#include "modelo.hpp"
+
+Resultado fcfs(const std::vector<Proceso>& procesos);
+Resultado roundRobin(const std::vector<Proceso>& procesos, Tiempo quantum);
+Resultado porPrioridad(const std::vector<Proceso>& procesos);
+Resultado hrrn(const std::vector<Proceso>& procesos);
+
+// Cada turno guarda un tramo y avanza el tiempo del planificador.
+inline void registrarTramo(Resultado& resultado, Tiempo& tiempo, int pid, Tiempo duracion) {
+    resultado.tramos.push_back({pid, tiempo, tiempo + duracion});
+    tiempo += duracion;
+}
+
+
+===== algoritmos/fcfs.cpp =====
+
+#include "planificadores.hpp"
+
+Resultado fcfs(const std::vector<Proceso>& procesos) {
+    Resultado resultado{"FCFS", {}};
+    Tiempo tiempo = 0;
+
+    // La lista llega ordenada por llegada: se consume en orden FIFO.
+    for (const auto& proceso : procesos) {
+        if (tiempo < proceso.llegada) {
+            registrarTramo(resultado, tiempo, 0, proceso.llegada - tiempo);
+        }
+        registrarTramo(resultado, tiempo, proceso.pid, proceso.rafaga);
+    }
+    return resultado;
+}
+
+
+===== algoritmos/round_robin.cpp =====
+
+#include "planificadores.hpp"
+
+#include <algorithm>
+#include <queue>
+
+Resultado roundRobin(const std::vector<Proceso>& procesos, Tiempo quantum) {
+    struct Trabajo {
+        const Proceso& proceso;
+        Tiempo pendiente;
+    };
+
+    Resultado resultado{"Round Robin", {}};
+    std::queue<Trabajo> listos;
+    Tiempo tiempo = 0;
+    std::size_t siguiente = 0;
+
+    auto recibirLlegadas = [&] {
+        while (siguiente < procesos.size() && procesos[siguiente].llegada <= tiempo) {
+            const auto& proceso = procesos[siguiente++];
+            listos.push({proceso, proceso.rafaga});
+        }
+    };
+
+    recibirLlegadas();
+    while (!listos.empty() || siguiente < procesos.size()) {
+        if (listos.empty()) {
+            registrarTramo(resultado, tiempo, 0, procesos[siguiente].llegada - tiempo);
+            recibirLlegadas();
+        }
+
+        auto trabajo = listos.front();
+        listos.pop();
+        const Tiempo turno = std::min(quantum, trabajo.pendiente);
+        registrarTramo(resultado, tiempo, trabajo.proceso.pid, turno);
+        trabajo.pendiente -= turno;
+
+        // Las llegadas durante el turno entran antes que el proceso que vuelve a la cola.
+        recibirLlegadas();
+        if (trabajo.pendiente > 0) {
+            listos.push(trabajo);
+        }
+    }
+    return resultado;
+}
+
+
+===== algoritmos/prioridad.cpp =====
+
+#include "planificadores.hpp"
+
+#include <algorithm>
+
+Resultado porPrioridad(const std::vector<Proceso>& procesos) {
+    Resultado resultado{"Prioridad", {}};
+    std::vector<const Proceso*> listos;
+    Tiempo tiempo = 0;
+    std::size_t siguiente = 0;
+
+    while (!listos.empty() || siguiente < procesos.size()) {
+        if (listos.empty() && tiempo < procesos[siguiente].llegada) {
+            registrarTramo(resultado, tiempo, 0, procesos[siguiente].llegada - tiempo);
+        }
+        while (siguiente < procesos.size() && procesos[siguiente].llegada <= tiempo) {
+            listos.push_back(&procesos[siguiente++]);
+        }
+
+        // Gana el valor numérico menor. min_element conserva el primero en caso de empate.
+        auto elegido = std::min_element(listos.begin(), listos.end(), [](auto a, auto b) {
+            return a->prioridad < b->prioridad;
+        });
+        registrarTramo(resultado, tiempo, (*elegido)->pid, (*elegido)->rafaga);
+        listos.erase(elegido);
+    }
+    return resultado;
+}
+
+
+===== algoritmos/hrrn.cpp =====
+
+#include "planificadores.hpp"
+
+#include <algorithm>
+
+Resultado hrrn(const std::vector<Proceso>& procesos) {
+    Resultado resultado{"HRRN", {}};
+    std::vector<const Proceso*> listos;
+    Tiempo tiempo = 0;
+    std::size_t siguiente = 0;
+
+    while (!listos.empty() || siguiente < procesos.size()) {
+        if (listos.empty() && tiempo < procesos[siguiente].llegada) {
+            registrarTramo(resultado, tiempo, 0, procesos[siguiente].llegada - tiempo);
+        }
+        while (siguiente < procesos.size() && procesos[siguiente].llegada <= tiempo) {
+            listos.push_back(&procesos[siguiente++]);
+        }
+
+        auto razonRespuesta = [tiempo](const Proceso* proceso) {
+            const Tiempo espera = tiempo - proceso->llegada;
+            return 1 + static_cast<long double>(espera) / proceso->rafaga;
+        };
+        auto elegido = std::max_element(listos.begin(), listos.end(), [&](auto a, auto b) {
+            return razonRespuesta(a) < razonRespuesta(b);
+        });
+        registrarTramo(resultado, tiempo, (*elegido)->pid, (*elegido)->rafaga);
+        listos.erase(elegido);
+    }
+    return resultado;
+}
+
+
+===== algoritmos/planificadores.cpp =====
+
+#include "planificadores.hpp"
+
+std::vector<Resultado> planificar(const std::vector<Proceso>& procesos, Tiempo quantum) {
+    return {fcfs(procesos), roundRobin(procesos, quantum), porPrioridad(procesos), hrrn(procesos)};
+}
+
+
+===== main.cpp =====
+
+#include "modelo.hpp"
+
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+
+Tiempo leerQuantum(const std::string& texto) {
+    std::size_t leidos = 0;
+    const Tiempo quantum = std::stoll(texto, &leidos);
+    if (leidos != texto.size() || quantum < 1 || quantum > 1'000'000'000) {
+        throw std::runtime_error("Quantum fuera de rango: " + texto);
+    }
+    return quantum;
+}
+
+std::vector<Proceso> cargarProcesos(const std::string& ruta) {
+    if (ruta == "-") {
+        return leerTraza(std::cin);
+    }
+
+    std::ifstream entrada(ruta);
+    if (!entrada) {
+        throw std::runtime_error("No se pudo abrir la traza: " + ruta);
+    }
+    return leerTraza(entrada);
+}
+
+void ejecutar(const std::vector<Proceso>& procesos, Tiempo quantum, const std::string& salida) {
+    const auto resultados = planificar(procesos, quantum);
+    guardarResultados(salida, procesos, resultados, quantum);
+    std::cout << "Guardado en " << salida << '\n';
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    const std::string modo = argc > 1 ? argv[1] : "";
+    const bool vivo = modo == "vivo" && argc == 5 && std::string(argv[2]) == "-";
+    const bool archivo = modo == "traza" && (argc == 5 || argc == 7);
+    if (!vivo && !archivo) {
+        std::cerr << "Uso: ./planificador traza ARCHIVO_O_- QUANTUM_US SALIDA_JSON"
+                     " [QUANTUM_2_US SALIDA_2]\n"
+                     "     ./planificador vivo - QUANTUM_US SALIDA_JSON\n";
+        return 1;
+    }
+
+    try {
+        const Tiempo quantum = leerQuantum(argv[3]);
+        if (vivo) {
+            ejecutarEnVivo(std::cin, quantum, argv[4]);
+            return 0;
+        }
+        const Tiempo segundoQuantum = argc == 7 ? leerQuantum(argv[5]) : 0;
+        const auto procesos = cargarProcesos(argv[2]);
+
+        std::cout << "Fuente: ftrace · " << procesos.size() << " procesos\n";
+        ejecutar(procesos, quantum, argv[4]);
+        if (segundoQuantum > 0) {
+            ejecutar(procesos, segundoQuantum, argv[6]);
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "Error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+
+===== salida/archivos_json.hpp =====
+
+#pragma once
+
+#include "modelo.hpp"
+
+void guardarEstadoEnVivo(const std::string& estado, const std::vector<Proceso>& procesos,
+                        Tiempo quantum, const std::string& mensaje = "");
+
+
+===== salida/salida_json.cpp =====
+
+#include "archivos_json.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <unordered_map>
+
+#include <unistd.h>
+
+namespace {
+
+void cadena(std::ostream& salida, const std::string& texto) {
+    static const std::string hex = "0123456789abcdef";
+    salida << '"';
+    for (const unsigned char c : texto) {
+        if (c == '"' || c == '\\') {
+            salida << '\\' << c;
+        } else if (c < 32) {
+            salida << "\\u00" << hex[c >> 4] << hex[c & 15];
+        } else {
+            salida << c;
+        }
+    }
+    salida << '"';
+}
+
+void escribirCaptura(std::ostream& salida, const std::vector<Proceso>& procesos) {
+    salida << "{\n  \"fuente\": \"ftrace\",\n  \"unidad\": \"us\",\n  \"cantidad_procesos\": "
+           << procesos.size()
+           << ",\n  \"procesos\": [";
+    const char* separador = "";
+    for (const auto& proceso : procesos) {
+        salida << separador << "\n    {\"pid\":" << proceso.pid << ",\"nombre\":";
+        cadena(salida, proceso.nombre);
+        salida << ",\"prioridad\":" << proceso.prioridad
+               << ",\"fin_observado_us\":" << proceso.finObservado
+               << ",\"llegada_us\":" << proceso.llegada << ",\"rafaga_us\":" << proceso.rafaga
+               << ",\"intervalos_cpu\":[";
+        const char* separadorIntervalos = "";
+        for (const auto& intervalo : proceso.intervalos) {
+            salida << separadorIntervalos << "{\"cpu\":" << intervalo.cpu
+                   << ",\"inicio_us\":" << intervalo.inicio << ",\"fin_us\":" << intervalo.fin << '}';
+            separadorIntervalos = ",";
+        }
+        salida << "]}";
+        separador = ",";
+    }
+    salida << "\n  ]";
+}
+
+double escribirResultado(std::ostream& salida, const Resultado& resultado,
+                         const std::vector<Proceso>& procesos, Tiempo quantum) {
+    salida << "\n    {\"algoritmo\":";
+    cadena(salida, resultado.algoritmo);
+    if (resultado.algoritmo == "Round Robin") {
+        salida << ",\"quantum_us\":" << quantum;
+    }
+    salida << ",\n      \"tramos\":[";
+
+    std::unordered_map<int, Tiempo> primerInicio;
+    std::unordered_map<int, Tiempo> ultimoFin;
+    const char* separador = "";
+    for (const auto& tramo : resultado.tramos) {
+        salida << separador << "{\"pid\":" << tramo.pid << ",\"inicio_us\":" << tramo.inicio
+               << ",\"fin_us\":" << tramo.fin << '}';
+        separador = ",";
+        if (tramo.pid != 0) {
+            primerInicio.try_emplace(tramo.pid, tramo.inicio);
+            ultimoFin[tramo.pid] = tramo.fin;
+        }
+    }
+
+    salida << "],\n      \"procesos\":[";
+    separador = "";
+    double sumaEspera = 0;
+    for (const auto& proceso : procesos) {
+        const Tiempo retorno = ultimoFin.at(proceso.pid) - proceso.llegada;
+        const Tiempo espera = retorno - proceso.rafaga;
+        const Tiempo respuesta = primerInicio.at(proceso.pid) - proceso.llegada;
+        sumaEspera += espera;
+        salida << separador << "{\"pid\":" << proceso.pid << ",\"espera_us\":" << espera
+               << ",\"respuesta_us\":" << respuesta << ",\"retorno_us\":" << retorno << '}';
+        separador = ",";
+    }
+
+    const double promedio = sumaEspera / procesos.size();
+    salida << "],\n      \"espera_promedio_us\":" << std::fixed << std::setprecision(3) << promedio
+           << '}';
+    return promedio;
+}
+
+void escribirResultados(std::ostream& salida, const std::vector<Proceso>& procesos,
+                        const std::vector<Resultado>& resultados, Tiempo quantum, bool mostrar) {
+    escribirCaptura(salida, procesos);
+    salida << ",\n  \"resultados\": [";
+    const char* separador = "";
+    for (const auto& resultado : resultados) {
+        salida << separador;
+        const double promedio = escribirResultado(salida, resultado, procesos, quantum);
+        if (mostrar) {
+            std::cout << resultado.algoritmo << " · espera promedio: " << std::fixed
+                      << std::setprecision(3) << promedio << " µs\n";
+        }
+        separador = ",";
+    }
+    salida << "\n  ]\n}";
+}
+
+void guardarArchivo(const std::string& archivo, const std::function<void(std::ostream&)>& escribir) {
+    const std::filesystem::path ruta(archivo);
+    if (ruta.has_parent_path()) {
+        std::filesystem::create_directories(ruta.parent_path());
+    }
+    const auto temporal = ruta.string() + "." + std::to_string(getpid()) + ".tmp";
+
+    try {
+        std::ofstream salida(temporal);
+        salida.exceptions(std::ios::failbit | std::ios::badbit);
+        escribir(salida);
+        salida << '\n';
+        salida.close();
+        std::filesystem::rename(temporal, ruta);
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove(temporal, error);
+        throw;
+    }
+}
+
+} // namespace
+
+void guardarResultados(const std::string& archivo, const std::vector<Proceso>& procesos,
+                       const std::vector<Resultado>& resultados, Tiempo quantum) {
+    guardarArchivo(archivo, [&](std::ostream& salida) {
+        escribirResultados(salida, procesos, resultados, quantum, true);
+    });
+}
+
+void guardarEstadoEnVivo(const std::string& estado, const std::vector<Proceso>& procesos,
+                        Tiempo quantum, const std::string& mensaje) {
+    guardarArchivo("resultados/.estado-en-vivo.json", [&](std::ostream& salida) {
+        salida << "{\"estado\":";
+        cadena(salida, estado);
+        salida << ",\"mensaje\":";
+        cadena(salida, mensaje);
+        salida << ",\"datos\":";
+        if (procesos.empty()) {
+            salida << "null";
+        } else {
+            escribirResultados(salida, procesos, planificar(procesos, quantum), quantum, false);
+        }
+        salida << '}';
+    });
+}
+
+
+===== salida/en_vivo.cpp =====
+
+#include "archivos_json.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <iostream>
+#include <mutex>
+#include <thread>
+
+void ejecutarEnVivo(std::istream& entrada, Tiempo quantum, const std::string& archivo) {
+    guardarEstadoEnVivo("capturando", {}, quantum);
+
+    std::mutex mutex;
+    std::condition_variable cambio;
+    std::vector<Proceso> nuevos;
+    bool capturaTerminada = false;
+    std::exception_ptr errorDePublicacion;
+
+    // Agrupa las llegadas para actualizar la vista hasta cuatro veces por segundo.
+    std::thread publicador([&] {
+        try {
+            std::vector<Proceso> acumulados;
+            std::unique_lock<std::mutex> bloqueo(mutex);
+            while (!cambio.wait_for(bloqueo, std::chrono::milliseconds(250),
+                                    [&] { return capturaTerminada; })) {
+                if (nuevos.empty()) {
+                    continue;
+                }
+                std::vector<Proceso> lote;
+                lote.swap(nuevos);
+                bloqueo.unlock();
+
+                for (auto& proceso : lote) {
+                    acumulados.push_back(std::move(proceso));
+                }
+                prepararLlegadas(acumulados);
+                guardarEstadoEnVivo("capturando", acumulados, quantum);
+
+                bloqueo.lock();
+            }
+        } catch (...) {
+            errorDePublicacion = std::current_exception();
+        }
+    });
+
+    auto cerrarPublicador = [&] {
+        {
+            std::lock_guard<std::mutex> bloqueo(mutex);
+            capturaTerminada = true;
+        }
+        cambio.notify_one();
+        publicador.join();
+    };
+
+    try {
+        const auto procesos = leerTraza(entrada, true, [&](const Proceso& terminado) {
+            std::lock_guard<std::mutex> bloqueo(mutex);
+            nuevos.push_back(terminado);
+        });
+        cerrarPublicador();
+
+        guardarResultados(archivo, procesos, planificar(procesos, quantum), quantum);
+        guardarEstadoEnVivo("finalizado", procesos, quantum, archivo);
+        std::cout << "Guardado en " << archivo << '\n';
+
+        if (errorDePublicacion) {
+            std::cerr << "La vista perdió actualizaciones intermedias. Se guardó el resultado final.\n";
+        }
+    } catch (const std::exception& error) {
+        if (publicador.joinable()) {
+            cerrarPublicador();
+        }
+        try {
+            guardarEstadoEnVivo("error", {}, quantum, error.what());
+        } catch (...) {
+            // El error original explica por qué se interrumpió la corrida.
+        }
+        throw;
+    }
+}
+
+
+===== Makefile =====
+
+CPPFLAGS += -I.
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wpedantic
+LDLIBS += -pthread
+
+FUENTES = main.cpp captura/recolector.cpp salida/salida_json.cpp salida/en_vivo.cpp \
+          algoritmos/planificadores.cpp algoritmos/fcfs.cpp algoritmos/round_robin.cpp \
+          algoritmos/prioridad.cpp algoritmos/hrrn.cpp
+CABECERAS = modelo.hpp algoritmos/planificadores.hpp salida/archivos_json.hpp
+
+planificador: $(FUENTES) $(CABECERAS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(FUENTES) $(LDLIBS) -o $@
+
+.PHONY: probar
+probar: planificador
+	python3 pruebas/verificar.py
+
+
+===== captura/capturar-traza.sh =====
+
+#!/usr/bin/env bash
+# Captura procesos reales durante una ventana. La traza se escribe en stdout.
+set -euo pipefail
+
+vivo=false
+if [[ ${1:-} == --vivo ]]; then
+    vivo=true
+    shift
+fi
+segundos=${1:-5}
+if [[ ! $segundos =~ ^([1-9]|[1-5][0-9]|60)$ || $# -gt 1 ]]; then
+    echo "Uso: sudo $0 [--vivo] [segundos, de 1 a 60]" >&2
+    exit 1
+fi
+
+raiz=${TRACEFS:-/sys/kernel/tracing}
+if [[ ! -d "$raiz/instances" ]]; then
+    echo "No se pudo acceder a $raiz/instances. Revisa el montaje y ejecuta con sudo." >&2
+    exit 1
+fi
+
+instancia="$raiz/instances/final-project-so-$$"
+mkdir -- "$instancia"
+trap 'rmdir -- "$instancia"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo 0 > "$instancia/tracing_on"
+echo global > "$instancia/trace_clock"
+echo 1 > "$instancia/events/sched/sched_switch/enable"
+echo 1 > "$instancia/events/sched/sched_process_exit/enable"
+
+echo 1 > "$instancia/tracing_on"
+if "$vivo"; then
+    estado=0
+    timeout "$segundos" cat "$instancia/trace_pipe" || estado=$?
+    [[ $estado == 0 || $estado == 124 ]] || exit "$estado"
+else
+    sleep "$segundos"
+fi
+echo 0 > "$instancia/tracing_on"
+
+if ! awk '/^(overrun|commit overrun|dropped events):/ && $NF + 0 > 0 { fallo = 1 }
+          END { exit fallo }' "$instancia"/per_cpu/cpu*/stats; then
+    echo 'La traza perdió eventos o no se pudo comprobar el búfer. Prueba una ventana más corta.' >&2
+    exit 1
+fi
+
+if "$vivo"; then
+    printf '\n# fin-captura-ftrace\n'
+else
+    cat -- "$instancia/trace"
+fi
+
+
+===== captura/en-vivo.sh =====
+
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+segundos=${1:-15}
+quantum=${2:-6000}
+archivo=${3:-resultados/linux.json}
+make
+mkdir -p resultados
+sudo -v
+
+(
+    flock -n 9 || { echo 'Ya hay una captura en vivo.' >&2; exit 1; }
+    sudo ./captura/capturar-traza.sh --vivo "$segundos" |
+        ./planificador vivo - "$quantum" "$archivo"
+) 9>resultados/.captura-en-vivo.lock
+
+
+===== view/react/package.json =====
+
+{
+  "name": "planificacion-cpu-view",
+  "private": true,
+  "packageManager": "pnpm@12.23.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "vite": "^7.0.0"
+  }
+}
+
+
+===== view/react/pnpm-workspace.yaml =====
+
+allowBuilds:
+  esbuild@0.28.2: true
+
+
+===== view/react/index.html =====
+
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#122c31">
+    <title>Planificación de CPU</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+
+
+===== view/react/vite.config.js =====
+
+import { readFileSync, watchFile, unwatchFile } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { defineConfig } from "vite";
+
+const estado = process.env.CAPTURA_ESTADO ??
+  fileURLToPath(new URL("../../resultados/.estado-en-vivo.json", import.meta.url));
+
+function leerEstado() {
+  try {
+    return JSON.parse(readFileSync(estado, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return { estado: "esperando", datos: null };
+    }
+    return { estado: "error", mensaje: "No se pudo leer el estado de la captura.", datos: null };
+  }
+}
+
+function configurarEventos(servidor) {
+  const clientes = new Set();
+  const enviar = (respuesta, datos) => respuesta.write(`data: ${JSON.stringify(datos)}\n\n`);
+  const publicar = () => {
+    if (!clientes.size) return;
+    const datos = leerEstado();
+    for (const respuesta of clientes) enviar(respuesta, datos);
+  };
+
+  watchFile(estado, { interval: 200, persistent: false }, publicar);
+  const heartbeat = setInterval(() => {
+    for (const respuesta of clientes) respuesta.write(": conectado\n\n");
+  }, 15_000);
+  heartbeat.unref();
+
+  servidor.middlewares.use("/api/captura", (solicitud, respuesta) => {
+    if (solicitud.method !== "GET") {
+      respuesta.writeHead(405, { Allow: "GET" }).end();
+      return;
+    }
+
+    respuesta.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    clientes.add(respuesta);
+    enviar(respuesta, leerEstado());
+    respuesta.on("close", () => clientes.delete(respuesta));
+  });
+
+  servidor.httpServer?.once("close", () => {
+    unwatchFile(estado, publicar);
+    clearInterval(heartbeat);
+  });
+}
+
+export default defineConfig({
+  plugins: [{
+    name: "captura-en-vivo",
+    configureServer: configurarEventos,
+    configurePreviewServer: configurarEventos,
+  }],
+});
+
+
+===== view/react/src/main.jsx =====
+
+import React, { useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { Gantt, ms } from "./Gantt.jsx";
+import { useCaptura } from "./useCaptura.js";
+import "./estilos.css";
+
+const estados = {
+  esperando: "Esperando captura",
+  capturando: "Captura en curso",
+  finalizado: "Captura finalizada",
+  error: "Captura interrumpida",
+};
+
+function Metricas({ datos }) {
+  return <section aria-labelledby="titulo-espera">
+    <h2 className="titulo-seccion" id="titulo-espera">Espera promedio</h2>
+    <div className="promedios">
+      {datos.resultados.map((resultado) => <article className="metrica" key={resultado.algoritmo}>
+        <h3>{resultado.algoritmo}</h3>
+        <strong>{ms(resultado.espera_promedio_us)} <small>ms</small></strong>
+      </article>)}
+    </div>
+  </section>;
+}
+
+function TablaProcesos({ datos }) {
+  const [algoritmo, cambiar] = useState("FCFS");
+  const resultado = datos.resultados.find((r) => r.algoritmo === algoritmo) ?? datos.resultados[0];
+  const metricas = new Map(resultado.procesos.map((p) => [p.pid, p]));
+  return <section className="panel" aria-labelledby="titulo-procesos">
+    <div className="panel-cabecera">
+      <h2 id="titulo-procesos">Tiempos por proceso</h2>
+      <label>Algoritmo <select value={resultado.algoritmo} onChange={(e) => cambiar(e.target.value)}>
+        {datos.resultados.map((r) => <option key={r.algoritmo}>{r.algoritmo}</option>)}
+      </select></label>
+    </div>
+    <div className="tabla">
+      <table>
+        <thead><tr>
+          <th>Proceso</th><th>PID</th><th>Prioridad</th><th>Llegada (ms)</th>
+          <th>Ráfaga (ms)</th><th>Espera (ms)</th><th>Respuesta (ms)</th><th>Retorno (ms)</th>
+        </tr></thead>
+        <tbody>{datos.procesos.map((p) => {
+          const m = metricas.get(p.pid);
+          return <tr key={p.pid}>
+            <th scope="row">{p.nombre}</th><td>{p.pid}</td><td>{p.prioridad}</td>
+            <td>{ms(p.llegada_us)}</td><td>{ms(p.rafaga_us)}</td><td>{ms(m.espera_us)}</td>
+            <td>{ms(m.respuesta_us)}</td><td>{ms(m.retorno_us)}</td>
+          </tr>;
+        })}</tbody>
+      </table>
+    </div>
+  </section>;
+}
+
+function App() {
+  const { conexion, captura, ejemplo } = useCaptura();
+  const [lectura, setLectura] = useState(null);
+  const [error, setError] = useState("");
+  const input = useRef(null);
+  const datos = lectura?.datos ?? captura.datos ?? (captura.estado === "esperando" ? ejemplo : null);
+  const fuente = lectura?.nombre ?? (captura.datos ? "Captura de Linux" : datos ? "Traza sintética de ejemplo" : "Linux · ftrace");
+  const enVivo = captura.estado === "capturando";
+  const estado = conexion !== "conectado" ? "Conectando al visor en vivo" : estados[captura.estado];
+
+  async function abrir(evento) {
+    const [archivo] = evento.target.files;
+    evento.target.value = "";
+    if (!archivo) return;
+    try {
+      const resultado = JSON.parse(await archivo.text());
+      if (resultado.fuente !== "ftrace" || !resultado.procesos?.length ||
+          resultado.resultados?.length !== 4) {
+        throw new Error("Selecciona un JSON generado por el planificador de ftrace.");
+      }
+      setLectura({ nombre: archivo.name, datos: resultado });
+      setError("");
+    } catch (fallo) {
+      setError(fallo.message);
+    }
+  }
+
+  return <>
+    <header className="cabecera">
+      <div className="envoltura">
+        <div className="barra-superior">
+          <span className="marca"><i aria-hidden="true" />Sistemas Operativos</span>
+          <div className="acciones">
+            {lectura && <button className="secundario" type="button" onClick={() => setLectura(null)}>Volver al directo</button>}
+            <button className="abrir" type="button" onClick={() => input.current.click()}>Abrir JSON <span aria-hidden="true">↗</span></button>
+            <input ref={input} type="file" accept=".json,application/json" onChange={abrir} hidden />
+          </div>
+        </div>
+        <div className="hero">
+          <div><h1>Planificación de CPU</h1><p>Cuatro algoritmos sobre los procesos de Linux</p></div>
+          <div className={`estado ${enVivo ? "activo" : ""}`} role="status">
+            <i aria-hidden="true" />{estado}
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main className="envoltura contenido">
+      <div className="contexto">
+        <span>{fuente}</span>
+        {datos && <strong data-testid="cantidad-procesos">
+          {datos.cantidad_procesos} {datos.cantidad_procesos === 1 ? "proceso" : "procesos"}
+        </strong>}
+      </div>
+      {(error || captura.estado === "error") && <p className="aviso" role="alert">{error || captura.mensaje}</p>}
+      {!lectura && captura.estado === "finalizado" && <p className="archivo">Resultado guardado en <code>{captura.mensaje}</code></p>}
+      {datos ? <>
+        <Metricas datos={datos} />
+        <Gantt key={fuente} datos={datos} />
+        <TablaProcesos datos={datos} />
+      </> : <section className="panel espera">
+        <h2>{enVivo ? "Esperando el primer proceso completo" : "Todavía no hay resultados"}</h2>
+        <p>{enVivo
+          ? "El recolector publica cada PID cuando observa su terminación."
+          : "Inicia la captura de ftrace o abre un JSON guardado."}</p>
+      </section>}
+    </main>
+  </>;
+}
+
+createRoot(document.getElementById("root")).render(<App />);
+
+
+===== view/react/src/Gantt.jsx =====
+
+import React, { useState } from "react";
+
+const colores = ["#489a85", "#6989c1", "#d9a350", "#a776a9", "#619ca7", "#cc8276"];
+const formato = new Intl.NumberFormat("es-PE", { maximumFractionDigits: 4 });
+export const ms = (tiempo) => formato.format(tiempo / 1000);
+
+export function Gantt({ datos }) {
+  const [seleccion, seleccionar] = useState(null);
+  const fin = Math.max(1, ...datos.resultados.map((r) => r.tramos.at(-1)?.fin_us ?? 0));
+  const procesos = new Map(datos.procesos.map((p, i) => [
+    p.pid, { nombre: p.nombre, color: colores[i % colores.length] },
+  ]));
+  procesos.set(0, { nombre: "CPU ociosa", color: "#cdd8d9" });
+  const incluyeOcio = datos.resultados.some((r) => r.tramos.some((tramo) => tramo.pid === 0));
+
+  return <section className="panel gantt" aria-labelledby="titulo-gantt">
+    <div className="panel-cabecera">
+      <h2 id="titulo-gantt">Orden de atención</h2>
+      <span className="nota">Tiempo del planificador</span>
+    </div>
+    <div className="leyenda" aria-label="Leyenda de procesos">
+      {[...procesos].filter(([pid]) => pid !== 0 || incluyeOcio).map(([pid, proceso]) =>
+        <span key={pid}><i style={{ background: proceso.color }} />{proceso.nombre}{pid ? ` · ${pid}` : ""}</span>
+      )}
+    </div>
+    <div className="grafico">
+      {datos.resultados.map((resultado) => <div className="fila-gantt" key={resultado.algoritmo}>
+        <div className="nombre-algoritmo">{resultado.algoritmo}
+          {resultado.quantum_us && <small>q = {ms(resultado.quantum_us)} ms</small>}
+        </div>
+        <div className="pista">
+          {resultado.tramos.map((tramo, i) => {
+            const proceso = procesos.get(tramo.pid);
+            const porcentaje = 100 * (tramo.fin_us - tramo.inicio_us) / fin;
+            const texto = `${resultado.algoritmo} · ${proceso.nombre} · ${ms(tramo.inicio_us)}–${ms(tramo.fin_us)} ms`;
+            return <button key={i} className="tramo" type="button" title={texto} aria-label={texto}
+              aria-pressed={seleccion === texto} onClick={() => seleccionar(texto)}
+              style={{ left: `${100 * tramo.inicio_us / fin}%`, width: `${porcentaje}%`, background: proceso.color }}>
+              {porcentaje >= 11 ? proceso.nombre : ""}
+            </button>;
+          })}
+        </div>
+      </div>)}
+      <div className="fila-gantt escala">
+        <span />
+        <div className="eje">{[0, 1, 2, 3, 4].map((i) => <span key={i}>{ms(i * fin / 4)} ms</span>)}</div>
+      </div>
+    </div>
+    <p className="detalle" aria-live="polite">{seleccion ?? "Selecciona un tramo para ver su intervalo."}</p>
+  </section>;
+}
+
+
+===== view/react/src/useCaptura.js =====
+
+import { useEffect, useState } from "react";
+
+export function useCaptura() {
+  const [conexion, setConexion] = useState("conectando");
+  const [captura, setCaptura] = useState({ estado: "esperando", datos: null });
+  const [ejemplo, setEjemplo] = useState(null);
+
+  useEffect(() => {
+    const controlador = new AbortController();
+    fetch("/ejemplo.json", { signal: controlador.signal })
+      .then((respuesta) => respuesta.ok ? respuesta.json() : null)
+      .then(setEjemplo)
+      .catch(() => {});
+
+    const eventos = new EventSource("/api/captura");
+    eventos.onopen = () => setConexion("conectado");
+    eventos.onerror = () => setConexion("reconectando");
+    eventos.onmessage = ({ data }) => {
+      const actualizacion = JSON.parse(data);
+      setCaptura((anterior) => ({
+        ...actualizacion,
+        datos: actualizacion.estado === "error" ? anterior.datos : actualizacion.datos,
+      }));
+    };
+
+    return () => {
+      eventos.close();
+      controlador.abort();
+    };
+  }, []);
+
+  return { conexion, captura, ejemplo };
+}
+
+
+===== view/react/src/estilos.css =====
+
+:root {
+  font-family: "Inter", system-ui, sans-serif;
+  color: #172d31;
+  background: #f2f6f4;
+  font-synthesis: none;
+  color-scheme: light;
+  --tinta: #172d31;
+  --borde: #dbe6df;
+  --verde: #2f7967;
+  --suave: #516763;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, select { font: inherit; }
+button { cursor: pointer; }
+button:focus-visible, select:focus-visible { outline: 2px solid #399f8a; outline-offset: 3px; }
+.envoltura { width: min(1120px, calc(100% - 52px)); margin-inline: auto; }
+.cabecera { background: #122c31; color: #fff; border-bottom: 3px solid #63b6a0; }
+.barra-superior { min-height: 65px; display: flex; align-items: center; justify-content: space-between; gap: 15px; border-bottom: 1px solid #375054; }
+.marca { display: flex; align-items: center; gap: 9px; font-size: .84rem; color: #d5e5e1; letter-spacing: .025em; font-weight: 650; }
+.marca i { width: 13px; height: 13px; border: 2px solid #83d2bb; border-radius: 4px; }
+.acciones { display: flex; align-items: center; gap: 8px; }
+.abrir, .secundario { border: 1px solid transparent; border-radius: 6px; padding: 8px 12px; font-size: .84rem; font-weight: 650; }
+.abrir { background: #d6f0e6; color: #193e35; }
+.abrir span { margin-left: 8px; }
+.secundario { background: transparent; color: #e7f4ef; border-color: #607975; }
+.hero { display: flex; justify-content: space-between; align-items: end; gap: 16px; padding: 29px 0 33px; }
+h1 { font-size: clamp(2.3rem, 5.5vw, 4rem); line-height: 1.02; letter-spacing: -.062em; margin: 0; font-weight: 750; }
+.hero p { color: #bcd2ce; margin: 11px 0 0; }
+.estado { display: flex; align-items: center; flex: none; gap: 8px; border: 1px solid #66817c; padding: 9px 12px; border-radius: 999px; color: #ecf6f3; font-size: .82rem; }
+.estado i { height: 8px; width: 8px; border-radius: 50%; background: #9cabaa; }
+.estado.activo i { background: #8ce4b7; box-shadow: 0 0 0 4px #345d50; }
+.contenido { padding: 20px 0 35px; }
+.contexto { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding-bottom: 13px; margin-bottom: 15px; color: var(--suave); border-bottom: 1px solid var(--borde); font-size: .86rem; }
+.contexto strong { color: #31574f; font-variant-numeric: tabular-nums; }
+h2 { font-size: 1.13rem; margin: 0; letter-spacing: -.025em; font-weight: 720; }
+.titulo-seccion { margin-bottom: 10px; }
+.promedios { display: grid; grid-template-columns: repeat(4, 1fr); gap: 13px; }
+.metrica { padding: 15px 17px; border: 1px solid var(--borde); border-top: 3px solid #6da692; background: #fff; border-radius: 9px; }
+.metrica h3 { margin: 0 0 5px; font-size: .86rem; color: var(--suave); font-weight: 630; }
+.metrica strong { font-size: 1.75rem; letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
+.metrica small { color: var(--verde); font-size: .83rem; letter-spacing: 0; }
+.panel { margin-top: 17px; padding: 17px 19px; background: #fff; border: 1px solid var(--borde); border-radius: 9px; }
+.panel-cabecera { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.nota, .panel-cabecera label, .detalle, .archivo { color: var(--suave); font-size: .83rem; }
+.leyenda { display: flex; flex-wrap: wrap; gap: 7px 17px; max-height: 70px; overflow: auto; margin: 13px 0; color: #375652; font-size: .78rem; }
+.leyenda span { display: flex; align-items: center; gap: 5px; }
+.leyenda i { width: 9px; height: 9px; border-radius: 3px; }
+.fila-gantt { display: grid; grid-template-columns: 104px minmax(0, 1fr); align-items: center; gap: 12px; margin-bottom: 8px; }
+.nombre-algoritmo { font-weight: 650; font-size: .84rem; }
+.nombre-algoritmo small { display: block; color: var(--suave); font-weight: 500; font-size: .72rem; }
+.pista { height: 32px; position: relative; background: #e9efee; border-radius: 4px; }
+.tramo { position: absolute; height: 100%; min-width: 1px; border: 1px solid white; border-radius: 4px; color: #122b30; font-size: .74rem; font-weight: 700; overflow: hidden; padding: 0; white-space: nowrap; text-overflow: ellipsis; }
+.tramo[aria-pressed="true"] { outline: 2px solid #266e67; outline-offset: 1px; z-index: 1; }
+.eje { display: flex; justify-content: space-between; gap: 4px; color: var(--suave); font-size: .72rem; font-variant-numeric: tabular-nums; }
+.detalle { margin: 10px 0 0; min-height: 1.2em; }
+select { margin-left: 4px; border: 1px solid #b4c9c2; border-radius: 5px; padding: 4px 7px; background: #fcfdfd; color: var(--tinta); }
+.tabla { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; width: 100%; white-space: nowrap; font-size: .84rem; font-variant-numeric: tabular-nums; }
+td, th { padding: 9px 7px; text-align: right; border-bottom: 1px solid var(--borde); }
+th:first-child { padding-left: 0; text-align: left; }
+thead th { color: var(--suave); font-weight: 630; }
+tbody tr:last-child > * { border: 0; }
+.espera { min-height: 150px; display: grid; place-content: center; text-align: center; }
+.espera p, .aviso { margin-bottom: 0; }
+.espera p { color: var(--suave); }
+.aviso { padding: 10px 12px; margin: 0 0 12px; color: #7b3b2b; border: 1px solid #f1cbc2; border-radius: 6px; background: #fff6f3; }
+.archivo { margin-top: -3px; }
+@media (max-width: 670px) {
+  .envoltura { width: calc(100% - 26px); }
+  .hero { align-items: start; flex-direction: column; }
+  .promedios { grid-template-columns: repeat(2, 1fr); }
+  .panel { padding-inline: 12px; }
+  .fila-gantt { grid-template-columns: 75px minmax(0, 1fr); gap: 7px; }
+}
+
+
+===== pruebas/verificar.py =====
+
+import json
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+
+def ejecutar(*argumentos, salida):
+    subprocess.run(["./planificador", *argumentos, salida], check=True)
+    return json.loads(salida.read_text())
+
+
+def tramos(resultado):
+    return [(t["pid"], t["inicio_us"], t["fin_us"]) for t in resultado["tramos"]]
+
+
+def verificar_metricas(corrida):
+    assert corrida["cantidad_procesos"] == len(corrida["procesos"])
+    for resultado in corrida["resultados"]:
+        ultimo_fin = 0
+        por_pid = {}
+        for pid, inicio, fin in tramos(resultado):
+            assert inicio == ultimo_fin and fin > inicio
+            ultimo_fin = fin
+            por_pid.setdefault(pid, []).append((inicio, fin))
+        for proceso, metrica in zip(corrida["procesos"], resultado["procesos"], strict=True):
+            assert proceso["pid"] == metrica["pid"]
+            intervalos = por_pid[proceso["pid"]]
+            rafaga = sum(fin - inicio for inicio, fin in intervalos)
+            assert rafaga == proceso["rafaga_us"] > 0
+            llegada = proceso["llegada_us"]
+            origen = corrida["procesos"][0]["fin_observado_us"]
+            assert llegada == proceso["fin_observado_us"] - origen
+            assert metrica["retorno_us"] == intervalos[-1][1] - llegada
+            assert metrica["respuesta_us"] == intervalos[0][0] - llegada >= 0
+            assert metrica["espera_us"] == metrica["retorno_us"] - rafaga >= 0
+        promedio = sum(m["espera_us"] for m in resultado["procesos"]) / corrida["cantidad_procesos"]
+        assert abs(promedio - resultado["espera_promedio_us"]) <= 0.00051
+
+
+with tempfile.TemporaryDirectory() as directorio:
+    salida = Path(directorio) / "resultado.json"
+    ronda = ejecutar("traza", "pruebas/cambios.trace", "3", salida=salida)
+    procesos = ronda["procesos"]
+    assert [p["llegada_us"] for p in procesos] == [0, 2, 3, 19]
+    assert [p["rafaga_us"] for p in procesos] == [10, 3, 4, 3]
+    assert procesos[0]["nombre"] == "carga larga"
+    assert [p["prioridad"] for p in procesos] == [125, 120, 110, 120]
+    assert len(procesos[0]["intervalos_cpu"]) == 2
+    fcfs, rr, prioridad, hrrn = ronda["resultados"]
+    assert tramos(fcfs) == [(101, 0, 10), (102, 10, 13), (103, 13, 17),
+                           (0, 17, 19), (104, 19, 22)]
+    assert tramos(rr) == [(101, 0, 3), (102, 3, 6), (103, 6, 9), (101, 9, 12),
+                         (103, 12, 13), (101, 13, 16), (101, 16, 17),
+                         (0, 17, 19), (104, 19, 22)]
+    assert [t[0] for t in tramos(prioridad)] == [101, 103, 102, 0, 104]
+    assert tramos(hrrn) == tramos(fcfs)
+    assert [r["espera_promedio_us"] for r in ronda["resultados"]] == [4.5, 3.5, 4.75, 4.5]
+    verificar_metricas(ronda)
+
+    variante = Path(directorio) / "variante.trace"
+    traza = Path("pruebas/cambios.trace").read_text()
+    variante.write_text(traza.replace("[001] d..2  100.000010", "[001] d..2  100.000005"))
+    ronda_hrrn = ejecutar("traza", variante, "3", salida=salida)
+    assert [t[0] for t in tramos(ronda_hrrn["resultados"][0])][:3] == [101, 102, 103]
+    assert [t[0] for t in tramos(ronda_hrrn["resultados"][3])][:3] == [101, 103, 102]
+    verificar_metricas(ronda_hrrn)
+
+    segunda_salida = Path(directorio) / "quantum-6.json"
+    subprocess.run(["./planificador", "traza", "-", "3", salida, "6", segunda_salida],
+                   input=traza, text=True, check=True)
+    assert json.loads(salida.read_text()) == ronda
+    quantum_6 = json.loads(segunda_salida.read_text())
+    assert quantum_6["fuente"] == "ftrace" and quantum_6["procesos"] == procesos
+    assert quantum_6["resultados"][1]["quantum_us"] == 6
+    assert tramos(quantum_6["resultados"][1]) != tramos(rr)
+    verificar_metricas(quantum_6)
+
+    # Mantener la entrada abierta para comprobar que se publica antes del cierre.
+    ejecutable = Path("planificador").resolve()
+    carpeta = Path(directorio)
+    estado = carpeta / "resultados/.estado-en-vivo.json"
+    final = carpeta / "vivo.json"
+    with subprocess.Popen([ejecutable, "vivo", "-", "3", final], cwd=carpeta,
+                          stdin=subprocess.PIPE, text=True) as vivo:
+        try:
+            vivo.stdin.write("\n".join(traza.splitlines()[:8]) + "\n")
+            vivo.stdin.flush()
+            limite = time.monotonic() + 5
+            while time.monotonic() < limite:
+                if estado.exists():
+                    actual = json.loads(estado.read_text())
+                    if actual.get("datos"):
+                        break
+                time.sleep(0.02)
+            else:
+                raise AssertionError("No se publicó la primera llegada en vivo")
+            assert actual["estado"] == "capturando" and actual["datos"]["cantidad_procesos"] == 1
+            assert not final.exists()
+            vivo.stdin.write("\n".join(traza.splitlines()[8:]) + "\n# fin-captura-ftrace\n")
+            vivo.stdin.close()
+            assert vivo.wait(timeout=5) == 0
+        finally:
+            if vivo.poll() is None:
+                vivo.kill()
+
+    assert json.loads(final.read_text()) == ronda
+    assert json.loads(estado.read_text())["estado"] == "finalizado"
+
+    incompleto = subprocess.run([ejecutable, "vivo", "-", "3", final], cwd=carpeta,
+                                input=traza, text=True, capture_output=True)
+    assert incompleto.returncode != 0 and json.loads(estado.read_text())["estado"] == "error"
+    assert json.loads(final.read_text()) == ronda
+
+print("Traza por archivo y stdin, emisión en vivo y JSON final verificados.")
